@@ -1,0 +1,427 @@
+import tkinter as tk
+from tkinter import ttk, messagebox, scrolledtext
+import threading
+import yt_dlp
+import re
+import ollama
+import cv2
+import os
+import tempfile
+import shutil
+import whisper
+from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, Image,
+                                 KeepTogether, PageBreak, HRFlowable)
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.pagesizes import LETTER
+from reportlab.lib.enums import TA_LEFT, TA_CENTER, TA_JUSTIFY
+from reportlab.lib import colors
+
+
+class YTDeepScholar:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("YouTube Deep Scholar Pro")
+        self.root.geometry("1000x950")
+        self.root.configure(padx=40, pady=40, bg="#ffffff")
+
+        tk.Label(root, text="🎓 AI Deep Scholar Pro", font=("Verdana", 24, "bold"),
+                 bg="#ffffff", fg="#1a237e").pack(pady=(0, 5))
+        tk.Label(root, text="Whisper + Ollama Visual Notes Generator",
+                 font=("Verdana", 10), bg="#ffffff", fg="#757575").pack(pady=(0, 30))
+
+        self.url_entry = tk.Entry(root, font=("Verdana", 12), width=90)
+        self.url_entry.pack(pady=10)
+        self.url_entry.insert(0, "Paste YouTube URL...")
+
+        self.btn = tk.Button(root, text="📘 GENERATE STUDY GUIDE",
+                             command=self.start_task,
+                             bg="#1a237e", fg="white",
+                             font=("Verdana", 12, "bold"), pady=15)
+        self.btn.pack(fill="x", pady=20)
+
+        self.status_var = tk.StringVar(value="System Ready")
+        tk.Label(root, textvariable=self.status_var,
+                 font=("Verdana", 10, "italic"), bg="#ffffff").pack()
+
+        self.progress = ttk.Progressbar(root, length=800)
+        self.progress.pack(pady=20, fill="x")
+
+        self.preview = scrolledtext.ScrolledText(root, font=("Consolas", 10), height=25)
+        self.preview.pack(fill="both", expand=True)
+
+    def log(self, msg, val):
+        self.status_var.set(msg)
+        self.progress['value'] = val
+        self.root.update_idletasks()
+
+    def start_task(self):
+        url = self.url_entry.get().strip()
+        if "http" not in url:
+            return
+        self.btn.config(state="disabled")
+        threading.Thread(target=self.logic, args=(url,), daemon=True).start()
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    #  MAIN PIPELINE
+    # ═══════════════════════════════════════════════════════════════════════════
+
+    def logic(self, url):
+        temp_dir = tempfile.mkdtemp()
+        video_path  = os.path.join(temp_dir, "video.mp4")
+        audio_path  = os.path.join(temp_dir, "audio.wav")
+
+        try:
+            # ── 1. Download video ──────────────────────────────────────────────
+            self.log("⬇  Downloading video...", 5)
+            ydl_opts = {
+                'format': 'best[ext=mp4]',
+                'outtmpl': video_path,
+                'quiet': True
+            }
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info  = ydl.extract_info(url, download=True)
+                title = info.get("title", "Study_Guide")
+
+            # ── 2. Extract full audio (WAV) for Whisper ────────────────────────
+            self.log("🎵  Extracting audio track...", 15)
+            self.extract_audio(video_path, audio_path)
+
+            # ── 3. Detect slide screenshots + their timestamps ─────────────────
+            self.log("📸  Detecting slides...", 30)
+            shots = self.extract_slides(video_path)   # [(label, img_path, ts), ...]
+
+            # ── 4. Load Whisper model once ─────────────────────────────────────
+            self.log("🔊  Loading Whisper model...", 40)
+            whisper_model = whisper.load_model("base")
+
+            # ── 5. For each slide: transcribe audio clip → Ollama note ─────────
+            slide_notes = []   # [(label, img_path, ts, raw_speech, ai_note), ...]
+            total = len(shots)
+
+            for i, (label, img_path, ts) in enumerate(shots):
+                pct = 40 + int((i / max(total, 1)) * 35)
+                self.log(f"🧠  Processing slide {i+1}/{total}...", pct)
+
+                # 5a. Clip a ~30-second audio window around the slide timestamp
+                clip_path = os.path.join(temp_dir, f"clip_{i}.wav")
+                self.clip_audio(audio_path, ts, clip_path, window=30)
+
+                # 5b. Whisper: transcribe the clip
+                raw_speech = self.transcribe_clip(whisper_model, clip_path)
+
+                # 5c. Ollama: turn raw speech into a concise structured note
+                ai_note = self.generate_slide_note(label, raw_speech)
+
+                slide_notes.append((label, img_path, ts, raw_speech, ai_note))
+
+                # Show in preview
+                self.preview.insert(tk.END,
+                    f"\n{'─'*60}\n{label}\n{ai_note}\n")
+                self.preview.see(tk.END)
+
+            # ── 6. Generate full summary report via Ollama ─────────────────────
+            self.log("📝  Generating summary report...", 78)
+            all_notes_text = "\n\n".join(
+                [f"[{label}]\n{note}" for label, _, _, _, note in slide_notes]
+            )
+            summary = self.generate_summary(title, all_notes_text)
+
+            self.preview.insert(tk.END,
+                f"\n{'═'*60}\nSUMMARY REPORT\n{summary}\n")
+            self.preview.see(tk.END)
+
+            # ── 7. Build PDF ───────────────────────────────────────────────────
+            self.log("📄  Building PDF...", 90)
+            self.export_pdf(title, slide_notes, summary)
+
+            self.log("✅  Done!", 100)
+            messagebox.showinfo("Done", "Study guide PDF created successfully!")
+
+        except Exception as e:
+            messagebox.showerror("Error", str(e))
+            import traceback; traceback.print_exc()
+
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            self.btn.config(state="normal")
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    #  AUDIO HELPERS
+    # ═══════════════════════════════════════════════════════════════════════════
+
+    def extract_audio(self, video_path, audio_path):
+        """Extract the full audio from the video as a 16 kHz mono WAV (ideal for Whisper)."""
+        import subprocess
+        subprocess.run([
+            "ffmpeg", "-y", "-i", video_path,
+            "-ar", "16000",   # 16 kHz sample rate — Whisper's native rate
+            "-ac", "1",       # mono
+            "-vn",            # no video
+            audio_path
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def clip_audio(self, audio_path, timestamp_sec, clip_path, window=30):
+        """Cut a [timestamp - window/2 .. timestamp + window/2] slice of the audio."""
+        import subprocess
+        half   = window / 2
+        start  = max(0, timestamp_sec - half)
+        import subprocess
+        subprocess.run([
+            "ffmpeg", "-y",
+            "-ss", str(start),
+            "-i", audio_path,
+            "-t",  str(window),
+            "-ar", "16000",
+            "-ac", "1",
+            clip_path
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def transcribe_clip(self, model, clip_path):
+        """Run Whisper on a short audio clip and return the transcript text."""
+        if not os.path.exists(clip_path):
+            return "No audio available for this segment."
+        result = model.transcribe(clip_path, fp16=False)
+        text   = result.get("text", "").strip()
+        return text if text else "No speech detected in this segment."
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    #  SLIDE DETECTION
+    # ═══════════════════════════════════════════════════════════════════════════
+
+    def extract_slides(self, video_path):
+        """
+        Frame-differencing slide detector.
+        Returns list of (label, image_path, timestamp_seconds).
+        """
+        cap   = cv2.VideoCapture(video_path)
+        shots = []
+        prev  = None
+        count = 0
+
+        fps    = cap.get(cv2.CAP_PROP_FPS) or 25
+        skip   = int(fps * 2)   # sample every 2 seconds
+        frame_no = 0
+
+        while True:
+            ret, frame = cap.read()
+            if not ret or count >= 20:
+                break
+
+            if frame_no % skip != 0:
+                frame_no += 1
+                continue
+
+            small = cv2.resize(frame, (640, 360))
+            gray  = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+            if prev is not None:
+                diff   = cv2.absdiff(prev, gray)
+                change = diff.sum()
+
+                if change > 3_000_000:
+                    ts_sec   = frame_no / fps
+                    mm, ss   = int(ts_sec // 60), int(ts_sec % 60)
+                    label    = f"Slide {count + 1}  —  {mm:02d}:{ss:02d}"
+                    img_path = f"slide_{count}.jpg"
+                    cv2.imwrite(img_path, frame)
+                    shots.append((label, img_path, ts_sec))
+                    count += 1
+
+            prev = gray
+            frame_no += 1
+
+        cap.release()
+        return shots
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    #  OLLAMA HELPERS
+    # ═══════════════════════════════════════════════════════════════════════════
+
+    def generate_slide_note(self, slide_label, raw_speech):
+        """
+        Ask Ollama to convert raw Whisper output into a clean, concise slide note.
+        """
+        if not raw_speech or raw_speech.startswith("No speech"):
+            return "No audio context available for this slide."
+
+        prompt = f"""You are a study-note assistant. Below is the raw speech transcript from a lecture video at the moment a new slide appeared ({slide_label}).
+
+Raw transcript:
+\"\"\"{raw_speech}\"\"\"
+
+Write a clean, concise note (3–5 bullet points) that captures the key ideas being explained at this moment. Use simple language. Do NOT mention that this came from audio or a transcript."""
+
+        res  = ollama.chat(model="llama3",
+                           messages=[{"role": "user", "content": prompt}])
+        return res['message']['content'].strip()
+
+    def generate_summary(self, title, all_notes_text):
+        """
+        Ask Ollama to produce a full structured summary report from all slide notes.
+        """
+        prompt = f"""You are an academic study-guide writer. Below are notes from each slide of a video titled "{title}".
+
+{all_notes_text}
+
+Write a comprehensive, well-structured SUMMARY REPORT with:
+1. Overview (2–3 paragraphs summarising the entire video)
+2. Key Concepts (bullet list of the most important ideas)
+3. Detailed Section Notes (one paragraph per major topic or slide group)
+4. Conclusion (what the viewer should take away)
+
+Use clear headings and professional language."""
+
+        res = ollama.chat(model="llama3",
+                          messages=[{"role": "user", "content": prompt}])
+        return res['message']['content'].strip()
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    #  PDF EXPORT
+    # ═══════════════════════════════════════════════════════════════════════════
+
+    def export_pdf(self, title, slide_notes, summary):
+        safe = re.sub(r'[^\w\s-]', '', title).replace(" ", "_")[:50]
+        pdf_path = f"{safe}.pdf"
+
+        doc = SimpleDocTemplate(
+            pdf_path, pagesize=LETTER,
+            leftMargin=54, rightMargin=54,
+            topMargin=54, bottomMargin=54
+        )
+
+        styles = getSampleStyleSheet()
+
+        # ── Custom paragraph styles ──────────────────────────────────────────
+        title_style = ParagraphStyle(
+            "DocTitle",
+            fontSize=22, fontName="Helvetica-Bold",
+            textColor=colors.HexColor("#1a237e"),
+            alignment=TA_CENTER, spaceAfter=6
+        )
+        subtitle_style = ParagraphStyle(
+            "DocSubtitle",
+            fontSize=11, fontName="Helvetica-Oblique",
+            textColor=colors.HexColor("#5c6bc0"),
+            alignment=TA_CENTER, spaceAfter=20
+        )
+        section_heading = ParagraphStyle(
+            "SectionHeading",
+            fontSize=14, fontName="Helvetica-Bold",
+            textColor=colors.HexColor("#1a237e"),
+            spaceBefore=16, spaceAfter=8
+        )
+        slide_label_style = ParagraphStyle(
+            "SlideLabel",
+            fontSize=11, fontName="Helvetica-Bold",
+            textColor=colors.HexColor("#283593"),
+            spaceBefore=10, spaceAfter=4
+        )
+        note_style = ParagraphStyle(
+            "NoteText",
+            fontSize=9, fontName="Helvetica",
+            textColor=colors.HexColor("#212121"),
+            backColor=colors.HexColor("#e8eaf6"),
+            leading=14, leftIndent=10, rightIndent=10,
+            spaceBefore=4, spaceAfter=14,
+            borderPadding=(8, 10, 8, 10)
+        )
+        summary_body = ParagraphStyle(
+            "SummaryBody",
+            fontSize=10, fontName="Helvetica",
+            textColor=colors.HexColor("#212121"),
+            leading=15, alignment=TA_JUSTIFY,
+            spaceBefore=4, spaceAfter=6
+        )
+        summary_heading = ParagraphStyle(
+            "SummaryHeading",
+            fontSize=12, fontName="Helvetica-Bold",
+            textColor=colors.HexColor("#283593"),
+            spaceBefore=12, spaceAfter=4
+        )
+
+        # ── Assemble story ───────────────────────────────────────────────────
+        story = []
+
+        # ─ Cover header ─
+        story += [
+            Paragraph(title, title_style),
+            Paragraph("AI Study Guide  |  Generated by YouTube Deep Scholar Pro", subtitle_style),
+            HRFlowable(width="100%", thickness=2, color=colors.HexColor("#1a237e")),
+            Spacer(1, 20),
+        ]
+
+        # ─ Slides section ─
+        story.append(Paragraph("📸  Visual Slides with AI Notes", section_heading))
+        story.append(HRFlowable(width="100%", thickness=0.5,
+                                color=colors.HexColor("#9fa8da")))
+        story.append(Spacer(1, 10))
+
+        for label, img_path, ts, raw_speech, ai_note in slide_notes:
+            mm, ss = int(ts // 60), int(ts % 60)
+
+            # Render the note lines — handle bullet points cleanly
+            note_paragraphs = []
+            for line in ai_note.split("\n"):
+                line = line.strip()
+                if line:
+                    # Escape any XML/HTML characters ReportLab might choke on
+                    safe_line = (line
+                                 .replace("&", "&amp;")
+                                 .replace("<", "&lt;")
+                                 .replace(">", "&gt;"))
+                    note_paragraphs.append(Paragraph(safe_line, note_style))
+
+            block = [
+                Paragraph(label, slide_label_style),
+                Paragraph(f"<i>⏱  Audio context: {mm:02d}:{ss:02d}</i>",
+                          ParagraphStyle("ts", fontSize=8,
+                                         fontName="Helvetica-Oblique",
+                                         textColor=colors.HexColor("#78909c"),
+                                         spaceAfter=4)),
+                Image(img_path, width=468, height=263),
+                Spacer(1, 6),
+            ] + note_paragraphs + [Spacer(1, 10)]
+
+            story.append(KeepTogether(block))
+
+        story.append(PageBreak())
+
+        # ─ Summary report section ─
+        story.append(Paragraph("📝  Summary Report", section_heading))
+        story.append(HRFlowable(width="100%", thickness=2,
+                                color=colors.HexColor("#1a237e")))
+        story.append(Spacer(1, 12))
+
+        # Render the summary — detect markdown-style headings (lines starting with #)
+        for line in summary.split("\n"):
+            line = line.strip()
+            if not line:
+                story.append(Spacer(1, 4))
+                continue
+
+            safe_line = (line
+                         .replace("&", "&amp;")
+                         .replace("<", "&lt;")
+                         .replace(">", "&gt;"))
+
+            if line.startswith("### "):
+                story.append(Paragraph(safe_line[4:], summary_heading))
+            elif line.startswith("## ") or line.startswith("# "):
+                story.append(Paragraph(re.sub(r'^#+\s*', '', safe_line), summary_heading))
+            elif line.startswith("- ") or line.startswith("* "):
+                story.append(Paragraph(f"• {safe_line[2:]}", summary_body))
+            else:
+                story.append(Paragraph(safe_line, summary_body))
+
+        doc.build(story)
+
+        # ─ Cleanup slide images ─
+        for _, p, _, _, _ in slide_notes:
+            if os.path.exists(p):
+                os.remove(p)
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = YTDeepScholar(root)
+    root.mainloop()
